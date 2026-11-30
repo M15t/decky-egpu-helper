@@ -45,6 +45,20 @@ The PCI ID identifies a model, not whether its physical connection is external.
 Internal backlight uses `/sys/class/backlight`, skipping any node on the eGPU
 (`1002:73ff`). The plugin stays non-root; if brightness is not writable the
 toggle disables with the error. Unload does not turn the panel back on.
+The toggle applies only while the eGPU drives a display; back on the built-in
+screen the brightness is restored. With Gamescope on the eGPU the firmware
+leaves the panel lit with no pipe, so brightness writes reach nothing; the
+plugin then runs `modetest` once on the iGPU (never during a game) so amdgpu
+powers the panel off.
+
+## LG TV wake
+
+The RX cards have no HDMI-CEC, so the dock cannot wake the TV. Setup → LG TV
+pairs with an LG webOS TV on the LAN (the TV asks to allow it once) and, with
+"Wake TV on eGPU" on, sends Wake-on-LAN and switches to the input that was
+showing at pairing whenever the eGPU arrives: boot, replug and every resume.
+The TV needs "Turn on via Wi-Fi" enabled. Pairing details live in the plugin
+settings; `tv/lgtv.py` speaks SSAP with the standard library only.
 
 ## Boot-time auto-fix
 

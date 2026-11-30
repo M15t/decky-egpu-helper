@@ -10,7 +10,8 @@ files = ("dist/index.js", "main.py", "plugin.json", "package.json", "README.md",
          "sleephook/egpu-helper.sudoers",
          "sleephook/install.py",
          "shaders/egpu-shader-swap.py", "shaders/egpu-helper-shaders.conf",
-         "shaders/egpu-helper-steam.conf")
+         "shaders/egpu-helper-steam.conf",
+         "tv/lgtv.py")
 for name in files:
     if not (root / name).is_file():
         raise SystemExit(f"Missing {name}; run pnpm build first.")

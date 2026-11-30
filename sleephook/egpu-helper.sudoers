@@ -1,3 +1,5 @@
 # Managed by eGPU Helper. Edits are overwritten when the plugin updates.
-# Auto-switch gives a hot-plugged eGPU its full BAR with this one command.
+# Auto-switch gives a hot-plugged eGPU its full BAR with rebar.
 @USER@ ALL=(root) NOPASSWD: @SCRIPT@ rebar
+# Safe remove stops the eGPU session and removes the card before unplugging.
+@USER@ ALL=(root) NOPASSWD: @SCRIPT@ eject

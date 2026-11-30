@@ -55,6 +55,12 @@ const setSleepHook = callable<[boolean, string], SleepHookStatus>("set_sleep_hoo
 const setKeepDock = callable<[boolean, string], SleepHookStatus>("set_keep_dock");
 const getAutoSwitch = callable<[], AutoSwitchStatus>("get_auto_switch");
 const setAutoSwitch = callable<[boolean], AutoSwitchStatus>("set_auto_switch");
+type TvStatus = { paired: boolean; ip: string | null; input: string | null; enabled: boolean; busy: boolean; note: string | null };
+const getTvStatus = callable<[], TvStatus>("get_tv_status");
+const pairTv = callable<[], TvStatus>("pair_tv");
+const setTvWake = callable<[boolean], TvStatus>("set_tv_wake");
+const testTv = callable<[], TvStatus>("test_tv");
+const safeRemove = callable<[], { message: string }>("safe_remove");
 const getShaderStatus = callable<[], ShaderStatus>("get_shader_status");
 const setShaderSwap = callable<[boolean], ShaderStatus>("set_shader_swap");
 const getShaderInfo = callable<[], ShaderInfo>("get_shader_info");
@@ -199,6 +205,30 @@ function StatusSection({ tick }: { tick: number }) {
           {running || status?.busy ? "Restart requested…" : ready && !status?.egpu_display ? "Restart to use eGPU" : "Restart Gamescope"}
         </ButtonItem>
       </PanelSectionRow>
+      {ready && (
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={() => showModal(
+              <ConfirmModal
+                strTitle="Safe remove eGPU?"
+                strDescription="Closes your game and moves Steam to the built-in screen. Unplug the dock once Steam shows there."
+                strOKButtonText="Remove"
+                strCancelButtonText="Cancel"
+                bDestructiveWarning
+                onOK={() => {
+                  safeRemove().then(
+                    result => setMessage(result.message),
+                    failure => setMessage(errorText(failure)),
+                  );
+                }}
+              />,
+            )}
+          >
+            Safe remove eGPU
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
       {message && (
         <PanelSectionRow>
           <Field childrenLayout="below" bottomSeparator="none">{message}</Field>
@@ -504,13 +534,81 @@ function ShadersPage({ tick }: { tick: number }) {
   );
 }
 
+function TvSection({ tick }: { tick: number }) {
+  const [tv, setTv] = useState<TvStatus | null>(null);
+  const [pairing, setPairing] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      if (disposed) return;
+      try { setTv(await getTvStatus()); } catch { /* keep the last status */ }
+      timer = setTimeout(poll, 3000);
+    };
+    void poll();
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [tick]);
+
+  const run = async (action: () => Promise<TvStatus>) => {
+    try {
+      setTv(await action());
+    } catch (failure) {
+      toaster.toast({ title: "LG TV", body: errorText(failure) });
+    }
+  };
+
+  const pair = async () => {
+    setPairing(true);
+    toaster.toast({ title: "LG TV", body: "Accept the prompt on the TV" });
+    await run(pairTv);
+    setPairing(false);
+  };
+
+  return (
+    <PanelSection title="LG TV">
+      <PanelSectionRow>
+        <ToggleField
+          label="Wake TV on eGPU"
+          description="Turns the TV on and picks the Ally's HDMI input at boot, wake and replug. Needs Turn on via Wi-Fi on the TV."
+          checked={Boolean(tv?.enabled)}
+          disabled={!tv?.paired}
+          onChange={(value) => { void run(() => setTvWake(value)); }}
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <Field
+          label={tv?.paired ? (tv.input ? tv.input.replace("_", " ") : "Paired") : "Not paired"}
+          description={[tv?.ip, tv?.note].filter(Boolean).join(" · ") || undefined}
+          bottomSeparator="none"
+        />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ButtonItem layout="below" disabled={pairing} onClick={() => { void pair(); }}>
+          {pairing ? "Waiting for the TV…" : tv?.paired ? "Pair again" : "Pair TV"}
+        </ButtonItem>
+      </PanelSectionRow>
+      {tv?.enabled && (
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={tv.busy} onClick={() => { void run(testTv); }}>
+            {tv.busy ? "Waking TV…" : "Wake TV now"}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
+    </PanelSection>
+  );
+}
+
 function SetupSection({ tick }: { tick: number }) {
   return (
-    <PanelSection title="Setup">
-      <AutofixToggle tick={tick} />
-      <AutoSwitchToggle tick={tick} />
-      <SleepHookToggle tick={tick} />
-    </PanelSection>
+    <>
+      <PanelSection title="Setup">
+        <AutofixToggle tick={tick} />
+        <AutoSwitchToggle tick={tick} />
+        <SleepHookToggle tick={tick} />
+      </PanelSection>
+      <TvSection tick={tick} />
+    </>
   );
 }
 

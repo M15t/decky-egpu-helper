@@ -11,6 +11,7 @@ import time
 
 PCI_DEVICES = Path("/sys/bus/pci/devices")
 BACKLIGHT = Path("/sys/class/backlight")
+DRM_CLASS = Path("/sys/class/drm")
 AMD_VENDOR = "1002"
 # RX 6600 (Navi 23) and RX 9070 / 9070 XT (Navi 48).
 EGPU_DEVICES = ("73ff", "73bf", "7550")
@@ -23,6 +24,9 @@ AUTO_SWITCH_POLL_SEC = 2
 AUTO_SWITCH_SETTLE_SEC = 3
 # The auto-fix touches its marker just before restarting; an arrival this soon after is its boot restart.
 AUTOFIX_GRACE_SEC = 30
+# How long after losing a displaying eGPU a stuck Steam shutdown is cut short.
+EGPU_LOST_WINDOW_SEC = 120
+STEAM_UNIT = "steam-launcher.service"
 RADEON_BRACKET = re.compile(r"\[([^\]]*Radeon[^\]]*)\]", re.IGNORECASE)
 
 
@@ -267,6 +271,43 @@ def internal_backlight_node():
     return (preferred or internal or [None])[0]
 
 
+def egpu_displays():
+    return any(gpu_ready(device) and drives_display(device["address"]) for device in gpu_status())
+
+
+def stranded_panel():
+    """The built-in eDP that Gamescope on the eGPU left lit, as (PCI address, connector).
+
+    The iGPU never takes this panel over from the firmware: DRM reports it disabled,
+    yet it keeps the boot logo lit, and backlight writes reach no hardware.
+    """
+    if not egpu_displays():
+        return None
+    for connector in DRM_CLASS.glob("card*-eDP-*"):
+        try:
+            device = connector.resolve().parents[2]
+            if is_egpu_id(*(pci_ids_for(device) or ("", ""))):
+                continue
+            if (connector / "enabled").read_text().strip() == "disabled":
+                return device.name, connector.name.split("-", 1)[1]
+        except (OSError, IndexError):
+            continue
+    return None
+
+
+async def release_panel(address, connector):
+    # One modeset then close: amdgpu disables the pipe and runs the eDP power-off sequence.
+    process = await asyncio.create_subprocess_exec(
+        "/usr/bin/modetest", "-M", "amdgpu", "-D", f"pci:{address}", "-s", f"{connector}:#0",
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL, env=clean_env(),
+    )
+    try:
+        await asyncio.wait_for(process.wait(), timeout=10)
+    except asyncio.TimeoutError:
+        process.kill()
+
+
 def read_backlight(node):
     brightness = sys_int(node / "brightness")
     maximum = sys_int(node / "max_brightness")
@@ -310,9 +351,14 @@ def load_settings():
         saved = int(saved) if saved is not None else None
     except (TypeError, ValueError):
         saved = None
+    tv = data.get("tv")
+    if not (isinstance(tv, dict) and isinstance(tv.get("ip"), str) and isinstance(tv.get("key"), str)):
+        tv = None
     return {
         "backlight_off": bool(data.get("backlight_off", False)),
         "saved_brightness": saved if saved and saved > 0 else None,
+        "tv": tv,
+        "tv_wake": bool(data.get("tv_wake")) and tv is not None,
         "auto_switch": bool(data.get("auto_switch", False)),
     }
 
@@ -323,6 +369,8 @@ def save_settings(settings):
         "backlight_off": bool(settings.get("backlight_off")),
         "saved_brightness": settings.get("saved_brightness"),
         "auto_switch": bool(settings.get("auto_switch")),
+        "tv": settings.get("tv"),
+        "tv_wake": bool(settings.get("tv_wake")),
     }))
 
 
@@ -362,6 +410,13 @@ def backlight_status(settings=None):
     }
 
 
+def restore_level(settings, maximum):
+    restore = settings.get("saved_brightness") or default_restore(maximum)
+    if maximum is not None:
+        restore = min(restore, maximum)
+    return max(1, restore)
+
+
 def apply_backlight(off, settings=None):
     settings = dict(settings if settings is not None else load_settings())
     node = internal_backlight_node()
@@ -377,10 +432,7 @@ def apply_backlight(off, settings=None):
         write_backlight(node, 0)
         settings["backlight_off"] = True
     else:
-        restore = settings.get("saved_brightness") or default_restore(current["max"])
-        if current["max"] is not None:
-            restore = min(restore, current["max"])
-        write_backlight(node, max(1, restore))
+        write_backlight(node, restore_level(settings, current["max"]))
         settings["backlight_off"] = False
     save_settings(settings)
     return settings
@@ -709,6 +761,16 @@ def remove_managed(files):
             path.unlink()
 
 
+TV_DIR = Path(__file__).resolve().parent / "tv"
+
+
+def lgtv():
+    spec = importlib.util.spec_from_file_location("lgtv", TV_DIR / "lgtv.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 SLEEP_HOOK_DIR = Path(__file__).resolve().parent / "sleephook"
 SLEEP_SERVICE = "egpu-sleep.service"
 SLEEP_RULE = "90-egpu-helper.rules"
@@ -829,10 +891,18 @@ class Plugin:
         self._lspci_at = 0.0
         self._backlight_lock = asyncio.Lock()
         self._backlight_task = None
+        # The stranded panel already switched off, so the poll runs modetest once per episode.
+        self._panel_released = None
         self._settings = load_settings()
         # None until the first poll, so a GPU already up when the plugin loads is no arrival.
         self._egpu_ready = None
         self._switch_due = None
+        self._egpu_displayed = False
+        self._egpu_lost_at = None
+        self._tv_task = None
+        self._tv_note = None
+        self._eject_task = None
+        self._eject_note = None
         self._switch_task = None
 
     async def lspci_names(self):
@@ -920,6 +990,37 @@ class Plugin:
             await systemctl("--no-block", "restart", TARGET)
             self._cooldown_until = time.monotonic() + 15
             return {"message": "Restart queued. Steam may disconnect while Gamescope restarts."}
+
+    async def safe_remove(self):
+        """Stop the session on the eGPU and remove the card, so the dock can be unplugged.
+
+        Unplugging an eGPU that is in use wedges amdgpu until reboot.
+        """
+        if self._eject_task and not self._eject_task.done():
+            raise RuntimeError("Safe remove is already running.")
+        path, content, _ = sleep_hook_files()[-1]
+        if not path.is_file() or path.read_text() != content:
+            raise RuntimeError("Safe remove needs the current sleep hook. Turn it on in Setup.")
+        if not any(gpu_ready(device) for device in await asyncio.to_thread(gpu_status)):
+            raise RuntimeError("No eGPU to remove.")
+
+        async def run():
+            # The session restarts on the built-in GPU, so the caller's UI goes away; run detached.
+            process = await asyncio.create_subprocess_exec(
+                str(SUDO), "-n", str(SLEEP_SCRIPT), "eject",
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, cwd="/",
+            )
+            output, _ = await process.communicate()
+            self._eject_note = "Safe to unplug" if process.returncode == 0 else (
+                output.decode(errors="replace").strip().splitlines() or ["Safe remove failed"])[-1]
+
+        self._eject_note = None
+        self._eject_task = asyncio.create_task(run())
+        return {"message": "Removing the eGPU. Unplug the dock once the built-in screen shows Steam."}
+
+    async def get_eject_status(self):
+        return {"busy": bool(self._eject_task and not self._eject_task.done()), "note": self._eject_note}
 
     async def _autofix_status(self):
         state = await asyncio.to_thread(lambda: managed_state(autofix_files(self._home)))
@@ -1047,7 +1148,7 @@ class Plugin:
             pass
 
     async def _unload(self):
-        for task in (self._backlight_task, self._switch_task):
+        for task in (self._backlight_task, self._switch_task, self._tv_task):
             if task:
                 task.cancel()
                 try:
@@ -1082,6 +1183,18 @@ class Plugin:
         # Track sysfs nodes, not presence: across sleep the eGPU can be gone for
         # less than one poll.
         ready = {device["node"] for device in await asyncio.to_thread(gpu_status) if gpu_ready(device)}
+        if self._egpu_displayed and not ready:
+            self._egpu_lost_at = time.monotonic()
+        elif ready:
+            self._egpu_lost_at = None  # Back, as after the sleep hook re-adds the card.
+        # Boot, a replug and every resume (the sleep hook re-adds the card) count as arrivals.
+        if ready and (self._egpu_ready is None or not ready <= self._egpu_ready):
+            self._wake_tv()
+        self._egpu_displayed = bool(ready) and await asyncio.to_thread(egpu_displays)
+        try:
+            await self._end_stuck_steam()
+        except (OSError, RuntimeError, asyncio.TimeoutError):
+            pass  # Retried next tick; the arrival bookkeeping below must still run.
         if not ready:
             self._switch_due = None
         elif self._egpu_ready is not None and not ready <= self._egpu_ready:
@@ -1101,12 +1214,86 @@ class Plugin:
         if await resize_egpu_bar():
             return  # The card is coming back with a full BAR; that arrival is handled next.
         # rebar may have restarted the session on the eGPU already.
-        if any(gpu_ready(device) and drives_display(device["address"]) for device in await asyncio.to_thread(gpu_status)):
+        if await asyncio.to_thread(egpu_displays):
             return
         try:
             await self.restart_gamescope()
         except RuntimeError:
             pass  # Already restarting, or no Gamescope session to move.
+
+    def _wake_tv(self):
+        tv = self._settings.get("tv")
+        if not (self._settings.get("tv_wake") and tv) or (self._tv_task and not self._tv_task.done()):
+            return
+
+        async def run():
+            try:
+                self._tv_note = await asyncio.to_thread(lgtv().wake, tv)
+            except Exception as failure:
+                self._tv_note = str(failure) or type(failure).__name__
+
+        self._tv_task = asyncio.create_task(run())
+
+    def _tv_status(self):
+        tv = self._settings.get("tv")
+        return {
+            "paired": tv is not None,
+            "ip": tv and tv.get("ip"),
+            "input": tv and tv.get("input"),
+            "enabled": bool(self._settings.get("tv_wake")),
+            "busy": bool(self._tv_task and not self._tv_task.done()),
+            "note": self._tv_note,
+        }
+
+    async def get_tv_status(self):
+        return self._tv_status()
+
+    async def pair_tv(self):
+        """Find the LG TV on the LAN and pair; the TV asks the user to allow it."""
+        if self._tv_task and not self._tv_task.done():
+            return self._tv_status()
+        try:
+            tv = await asyncio.to_thread(lgtv().pair)
+        except Exception as failure:
+            self._tv_note = str(failure) or type(failure).__name__
+            return self._tv_status()
+        async with self._backlight_lock:
+            settings = {**self._settings, "tv": tv, "tv_wake": True}
+            await asyncio.to_thread(save_settings, settings)
+            self._settings = settings
+        self._tv_note = f"Paired with {tv['ip']}" + (f", input {tv['input']}" if tv["input"] else "")
+        return self._tv_status()
+
+    async def set_tv_wake(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        async with self._backlight_lock:
+            settings = {**self._settings, "tv_wake": enabled and self._settings.get("tv") is not None}
+            await asyncio.to_thread(save_settings, settings)
+            self._settings = settings
+        return self._tv_status()
+
+    async def test_tv(self):
+        self._wake_tv()
+        return self._tv_status()
+
+    async def _end_stuck_steam(self):
+        """Cut short the Steam shutdown after the eGPU it drew on disappeared.
+
+        Gamescope aborts at once, but Steam ignores SIGTERM on the lost GPU, so the
+        session waits out the unit's 60 s stop timeout before restarting on the iGPU.
+        """
+        if self._egpu_lost_at is None:
+            return
+        if time.monotonic() - self._egpu_lost_at > EGPU_LOST_WINDOW_SEC or not self._settings.get("auto_switch"):
+            self._egpu_lost_at = None
+            return
+        # Only after Gamescope crashed: a clean restart also stops Steam, and gets to finish.
+        if (await unit_status("gamescope-session.service")).get("Result") != "core-dump":
+            return
+        if (await unit_status(STEAM_UNIT)).get("ActiveState") == "deactivating":
+            self._egpu_lost_at = None
+            await systemctl("kill", "--signal=SIGKILL", STEAM_UNIT)
 
     async def _keep_backlight_off(self):
         while True:
@@ -1121,6 +1308,18 @@ class Plugin:
                     if node is None:
                         continue
                     current = read_backlight(node)
+                    if not await asyncio.to_thread(egpu_displays):
+                        # Back on the built-in screen, as after losing the eGPU: give it light.
+                        self._panel_released = None
+                        if not current["requested"]:
+                            write_backlight(node, restore_level(self._settings, current["max"]))
+                        continue
+                    panel = await asyncio.to_thread(stranded_panel)
+                    # Never modeset mid-game; a game holds the panel lit until it exits.
+                    if panel != self._panel_released and not (panel and await asyncio.to_thread(game_running)):
+                        if panel:
+                            await release_panel(*panel)
+                        self._panel_released = panel
                     if (current["requested"] or 0) > 0:
                         write_backlight(node, 0)
                 except (FileNotFoundError, OSError, PermissionError, ValueError):
@@ -1135,6 +1334,8 @@ class Plugin:
                 self._settings = await asyncio.to_thread(
                     apply_backlight, bool(enabled), self._settings,
                 )
+                # Turning the switch on releases a stranded panel on the next poll.
+                self._panel_released = None
             except PermissionError as failure:
                 status = backlight_status(self._settings)
                 status["available"] = False

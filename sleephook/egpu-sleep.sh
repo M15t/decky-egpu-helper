@@ -3,7 +3,8 @@
 # pre: detach the eGPU from PCI before sleep. post: rescan PCI after wake.
 # With keep-dock, pre also releases a docked USB4 controller and post rebinds it.
 # pm on|auto: set runtime PM for the USB4 controller and the PCIe ports it tunnels.
-# rebar: give a hot-plugged eGPU its full BAR. The Decky user may run this through sudo
+# eject: stop what uses the eGPU and remove it, so the dock can be unplugged safely.
+# rebar: give a hot-plugged eGPU its full BAR. The Decky user may run rebar and eject through sudo
 # without a password, so never trust the caller's environment.
 PATH=/usr/bin:/bin
 EGPU_ID='@EGPU_ID@'
@@ -110,9 +111,7 @@ free_egpu() {
     return 1
 }
 
-case "$1" in
-pre)
-    free_egpu || echo "egpu-sleep: eGPU still in use after 10s; removing it anyway"
+remove_egpus() {
     for dev in /sys/bus/pci/devices/*; do
         # Removing a function earlier in this loop makes its later entry stale.
         [[ -e "$dev/vendor" ]] || continue
@@ -128,6 +127,12 @@ pre)
             echo 1 > "$fn/remove"
         done
     done
+}
+
+case "$1" in
+pre)
+    free_egpu || echo "egpu-sleep: eGPU still in use after 10s; removing it anyway"
+    remove_egpus
     # Some docks never leave the USB4 router sleep the kernel puts them in.
     # Release the controller the way shutdown does, which skips that sleep.
     # The Ally then stays out of hardware sleep until wake.
@@ -150,6 +155,17 @@ post)
     fi
     echo "egpu-sleep: rescanning PCI"
     echo 1 > /sys/bus/pci/rescan
+    start_daemons
+    ;;
+eject)
+    # Safe remove before unplugging: an eGPU lost while in use wedges amdgpu until
+    # reboot. The session restarts on the built-in GPU.
+    if ! free_egpu; then
+        echo "egpu-sleep: eGPU still in use after 10s; not removing it"
+        start_daemons
+        exit 1
+    fi
+    remove_egpus
     start_daemons
     ;;
 rebar)

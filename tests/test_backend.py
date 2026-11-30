@@ -7,7 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import MagicMock, AsyncMock, patch
 
 import main
 
@@ -703,7 +703,7 @@ class SleepHookTests(unittest.IsolatedAsyncioTestCase):
             main.write_managed(self.files[-1:])
             self.assertEqual(main.sleep_hook_state()[0], "current")
 
-    def test_sudoers_allows_only_rebar(self):
+    def test_sudoers_allows_only_rebar_and_eject(self):
         path, content, mode = self.files[-1]
         self.assertEqual(path, self.root / "etc/sudoers.d/zz-egpu-helper")
         self.assertNotIn(".", path.name)
@@ -711,7 +711,8 @@ class SleepHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(path.name, "wheel-prepare-oobe-test")
         self.assertFalse(mode & 0o022)
         rule = [line for line in content.splitlines() if line and not line.startswith("#")]
-        self.assertEqual(rule, [f"{main.decky_user()} ALL=(root) NOPASSWD: /etc/egpu-sleep/egpu-sleep.sh rebar"])
+        script = f"{main.decky_user()} ALL=(root) NOPASSWD: /etc/egpu-sleep/egpu-sleep.sh"
+        self.assertEqual(rule, [f"{script} rebar", f"{script} eject"])
         self.assertIn(main.MANAGED, content)
 
     def test_bad_sudoers_is_never_written(self):
@@ -830,6 +831,67 @@ class AutoSwitchTests(unittest.IsolatedAsyncioTestCase):
 
     def plug(self, node=1):
         self.gpus = [{"address": "0000:05:00.0", "node": node, "driver": "amdgpu", "drm": True, "name": "RX 6600"}]
+
+    async def test_lost_displaying_egpu_kills_stuck_steam(self):
+        units = {"ActiveState": "active", "Result": "core-dump"}
+        kill = AsyncMock(return_value="")
+        with patch.object(main, "unit_status", new=AsyncMock(side_effect=lambda unit: units)), \
+                patch.object(main, "systemctl", new=kill), \
+                patch.object(main, "drives_display", return_value=True):
+            self.plug()
+            await self.tick()
+            self.gpus = []
+            await self.tick()
+            kill.assert_not_awaited()  # Steam has not started shutting down yet.
+            units = {"ActiveState": "deactivating", "Result": "core-dump"}
+            await self.tick()
+            kill.assert_awaited_once_with("kill", "--signal=SIGKILL", main.STEAM_UNIT)
+            await self.tick()
+            kill.assert_awaited_once()
+
+    async def test_resume_restart_leaves_steam_alone(self):
+        # The sleep hook removes and re-adds the card; Auto-switch then restarts cleanly.
+        kill = AsyncMock(return_value="")
+        clean = AsyncMock(return_value={"ActiveState": "deactivating", "Result": "success"})
+        with patch.object(main, "unit_status", new=clean), \
+                patch.object(main, "systemctl", new=kill), \
+                patch.object(main, "drives_display", return_value=True):
+            self.plug()
+            await self.tick()
+            self.gpus = []
+            await self.tick()
+            self.plug(node=2)
+            await self.tick()
+            self.assertIsNone(self.plugin._egpu_lost_at)
+            for _ in range(3):
+                await self.tick()
+            kill.assert_not_awaited()
+
+    async def test_lost_egpu_leaves_steam_without_auto_switch(self):
+        self.plugin._settings = {"auto_switch": False}
+        kill = AsyncMock(return_value="")
+        deactivating = AsyncMock(return_value={"ActiveState": "deactivating"})
+        with patch.object(main, "unit_status", new=deactivating), \
+                patch.object(main, "systemctl", new=kill), \
+                patch.object(main, "drives_display", return_value=True):
+            self.plug()
+            await self.tick()
+            self.gpus = []
+            await self.tick()
+            kill.assert_not_awaited()
+
+    async def test_arrival_wakes_paired_tv_once(self):
+        wake = MagicMock(return_value="TV switched to HDMI_1")
+        self.plugin._settings = {"auto_switch": True, "tv_wake": True, "tv": {"ip": "10.0.0.9", "key": "k"}}
+        with patch.object(main, "lgtv", return_value=SimpleNamespace(wake=wake)):
+            await self.tick()
+            wake.assert_not_called()
+            self.plug()
+            await self.tick()
+            await self.plugin._tv_task
+            await self.tick()
+            wake.assert_called_once_with({"ip": "10.0.0.9", "key": "k"})
+            self.assertEqual(self.plugin._tv_status()["note"], "TV switched to HDMI_1")
 
     async def test_arrival_restarts_once_after_settling(self):
         await self.tick()
@@ -971,6 +1033,28 @@ class HintTests(unittest.IsolatedAsyncioTestCase):
                 (connector / "enabled").write_text("enabled\n")
                 self.assertTrue(main.drives_display("0000:05:00.0"))
                 self.assertFalse(main.drives_display("0000:64:00.0"))
+
+    def test_stranded_panel_needs_egpu_display_and_disabled_edp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            device = Path(folder) / "pci/0000:64:00.0"
+            connector = device / "drm/card1/card1-eDP-1"
+            connector.mkdir(parents=True)
+            (device / "vendor").write_text("0x1002\n")
+            (device / "device").write_text("0x150e\n")
+            (connector / "enabled").write_text("disabled\n")
+            drm = Path(folder) / "class"
+            drm.mkdir()
+            (drm / "card1-eDP-1").symlink_to(connector)
+            egpu = [{"address": "0000:05:00.0", "driver": "amdgpu", "drm": True}]
+            with patch.object(main, "DRM_CLASS", drm), \
+                    patch.object(main, "gpu_status", return_value=egpu), \
+                    patch.object(main, "drives_display", return_value=True) as display:
+                self.assertEqual(main.stranded_panel(), ("0000:64:00.0", "eDP-1"))
+                (connector / "enabled").write_text("enabled\n")
+                self.assertIsNone(main.stranded_panel())
+                (connector / "enabled").write_text("disabled\n")
+                display.return_value = False
+                self.assertIsNone(main.stranded_panel())
 
     async def test_usb_fallback_only_without_authorized_dock(self):
         with tempfile.TemporaryDirectory() as folder:
