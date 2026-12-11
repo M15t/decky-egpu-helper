@@ -776,6 +776,7 @@ SLEEP_SERVICE = "egpu-sleep.service"
 SLEEP_RULE = "90-egpu-helper.rules"
 SLEEP_MODPROBE = "egpu-thunderbolt.conf"
 SLEEP_SUDOERS = "egpu-helper.sudoers"
+SLEEP_KEEP = "egpu-helper-keep.conf"
 SLEEP_SCRIPT = Path("/etc/egpu-sleep/egpu-sleep.sh")
 REBAR_TIMEOUT_SEC = 90
 # Lives next to the installed sleep hook script while Keep dock linked is on.
@@ -800,6 +801,8 @@ def sleep_hook_files(root=Path("/")):
         (root / "etc/systemd/system" / SLEEP_SERVICE, (SLEEP_HOOK_DIR / SLEEP_SERVICE).read_text(), 0o644),
         (root / "etc/udev/rules.d" / SLEEP_RULE, (SLEEP_HOOK_DIR / SLEEP_RULE).read_text(), 0o644),
         (root / "etc/modprobe.d" / SLEEP_MODPROBE, (SLEEP_HOOK_DIR / SLEEP_MODPROBE).read_text(), 0o644),
+        # SteamOS updates keep /etc files only when a keep list names them.
+        (root / "etc/atomic-update.conf.d" / SLEEP_KEEP, (SLEEP_HOOK_DIR / SLEEP_KEEP).read_text(), 0o644),
         # sudo accepts a sudoers file that is not writable by others; 0644 keeps it readable
         # for the plugin's status check. The last matching rule wins and sudoers.d is read
         # in name order, so the name must sort after SteamOS's "wheel", whose rule asks
@@ -868,7 +871,7 @@ async def sudo_python(password, script, *args):
     text = stderr.decode(errors="replace").strip()
     if "incorrect password" in text or "no password was provided" in text:
         raise RuntimeError("Wrong password. You can try again.")
-    raise RuntimeError(text[-2000:] or "Sleep hook setup failed.")
+    raise RuntimeError(text[-2000:] or "System hook setup failed.")
 
 
 SUDO = Path("/usr/bin/sudo")
@@ -1000,7 +1003,7 @@ class Plugin:
             raise RuntimeError("Safe remove is already running.")
         path, content, _ = sleep_hook_files()[-1]
         if not path.is_file() or path.read_text() != content:
-            raise RuntimeError("Safe remove needs the current sleep hook. Turn it on in Setup.")
+            raise RuntimeError("Safe remove needs the current system hook. Turn it on in Setup.")
         if not any(gpu_ready(device) for device in await asyncio.to_thread(gpu_status)):
             raise RuntimeError("No eGPU to remove.")
 

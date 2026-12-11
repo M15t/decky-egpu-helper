@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -694,6 +695,17 @@ class SleepHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path, self.root / "etc/modprobe.d/egpu-thunderbolt.conf")
         self.assertIn(main.MANAGED, content)
         self.assertIn("options thunderbolt host_reset=0\n", content)
+
+    def test_steamos_update_keeps_every_hook_file(self):
+        # SteamOS reads /etc/atomic-update.conf.d/*.conf as rsync include patterns.
+        keep, content, _ = next(file for file in self.files if file[0].parent.name == "atomic-update.conf.d")
+        self.assertEqual(keep.suffix, ".conf")
+        patterns = [line for line in content.splitlines() if line and not line.startswith("#")]
+        regexes = [re.escape(line).replace(r"\*\*", ".*").replace(r"\*", "[^/]*") for line in patterns]
+        kept = [f"/{path.relative_to(self.root)}" for path, _, _ in self.files if path != keep]
+        kept += [str(main.SLEEP_SCRIPT.with_name(main.KEEP_DOCK_NAME)), "/etc/lact/config.yaml"]
+        for path in kept:
+            self.assertTrue(any(re.fullmatch(regex, path) for regex in regexes), path)
 
     def test_file_added_by_update_reports_outdated(self):
         main.write_managed(self.files[:-1])

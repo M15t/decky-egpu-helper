@@ -9,7 +9,7 @@ A standalone Decky plugin for AMD eGPUs listed in `EGPU_DEVICES` in `main.py`:
   When the dock only enumerates its USB controller (no USB4 link), it says to
   press the TB5 button on the dock.
 - Manually restart `gamescope-session.target` after confirmation.
-- **Setup** toggles the boot-time auto-fix, auto-switch, the sleep hook, and
+- **Setup** toggles the boot-time auto-fix, auto-switch, the system hook, and
   separate shader caches per GPU (see below).
 - Optionally force the internal panel backlight off. Preference is remembered.
   Gamescope may rewrite brightness, so the plugin keeps writing `0` while the
@@ -102,7 +102,12 @@ When one arrives, it waits 3 seconds for DRM to settle, then restarts
 - An arrival while the toggle is off is dropped, so turning it on later does
   not restart Gamescope for an old arrival.
 
-## Sleep hook
+## System hook
+
+**Setup → System hook** installs everything the plugin needs root for in one
+step: the sleep hook, the USB4 runtime PM rule, the Resizable BAR fixes, the
+passwordless rule for `rebar` and Safe remove, and a SteamOS keep list. Each part
+is described below.
 
 With the eGPU attached, the Ally can hang in s2idle and never wake. The sleep
 hook is a system unit, `egpu-sleep.service`, tied to `sleep.target`. Before
@@ -164,13 +169,13 @@ retried. The removed ports come back at the next PCI rescan (after sleep); they 
 matter for devices daisy-chained behind the dock. The hook installs
 `/etc/sudoers.d/zz-egpu-helper`, a passwordless rule for that one command.
 
-**Setup → Sleep hook** asks for the `deck` password and runs
+**Setup → System hook** asks for the `deck` password and runs
 `sleephook/install.py` through `sudo`. The password goes to `sudo` on stdin and
 is not stored. It writes
 `/etc/egpu-sleep/egpu-sleep.sh`, `/etc/systemd/system/egpu-sleep.service` and
 `/etc/udev/rules.d/90-egpu-helper.rules`,
-`/etc/modprobe.d/egpu-thunderbolt.conf` and `/etc/sudoers.d/zz-egpu-helper` (checked
-with `visudo` first), enables the unit, and applies the
+`/etc/modprobe.d/egpu-thunderbolt.conf`, `/etc/atomic-update.conf.d/egpu-helper-keep.conf`
+and `/etc/sudoers.d/zz-egpu-helper` (checked with `visudo` first), enables the unit, and applies the
 runtime PM setting right away. Hand-installed copies are kept as `.bak`. The
 script's ID pattern comes from `EGPU_DEVICES`. Turning the toggle off disables
 the unit, restores runtime PM to `auto`, and deletes the managed files. To do
@@ -182,9 +187,19 @@ sudo /usr/bin/python3 sleephook/install.py --keep-dock on    # or off
 sudo /usr/bin/python3 sleephook/install.py --remove          # remove
 ```
 
+A SteamOS update drops every change in `/etc` that no keep list names (a copy
+goes to `/var/lib/steamos-atomupd/etc_backup/`). Without a keep list, SteamOS
+3.9.8 deleted the hook's script, sudoers rule, udev rule and modprobe option, so
+the eGPU lost its full BAR. `egpu-helper-keep.conf` names the hook's files. It
+also names LACT's `/etc/lact/config.yaml` and `/etc/modprobe.d/99-amdgpu-overdrive.conf`,
+which the same update reset, losing the fan curve, power limit and undervolt.
+Files lost before the hook was installed are not brought back: turn the hook on
+again, and restore LACT's settings in LACT. Turn the hook off before uninstalling
+the plugin, or its files, including the sudoers rule, stay through updates too.
+
 ### Keep dock linked during sleep
 
-Experimental and off by default. It appears under the sleep hook once that is
+Experimental and off by default. It appears under the system hook once that is
 installed, and toggles `/etc/egpu-sleep/keep-dock` through the same installer.
 
 While the marker exists and a USB4 device is attached, the hook also unbinds the

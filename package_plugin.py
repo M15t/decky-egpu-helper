@@ -6,7 +6,7 @@ root = Path(__file__).resolve().parent
 files = ("dist/index.js", "main.py", "plugin.json", "package.json", "README.md",
          "autofix/egpu-gamescope-fix.sh", "autofix/egpu-gamescope-fix.service",
          "sleephook/egpu-sleep.sh", "sleephook/egpu-sleep.service", "sleephook/90-egpu-helper.rules",
-         "sleephook/egpu-thunderbolt.conf",
+         "sleephook/egpu-thunderbolt.conf", "sleephook/egpu-helper-keep.conf",
          "sleephook/egpu-helper.sudoers",
          "sleephook/install.py",
          "shaders/egpu-shader-swap.py", "shaders/egpu-helper-shaders.conf",

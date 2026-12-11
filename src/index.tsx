@@ -352,13 +352,13 @@ function SleepHookToggle({ tick }: { tick: number }) {
     <>
     <PanelSectionRow>
       <ToggleField
-        label="Sleep hook"
+        label="System hook"
         checked={requested ?? installed}
         disabled={!status?.can_change}
         description={status?.busy ? "Applying…" : error || status?.error || (!status ? "Checking…" : installDescription(
           status.state,
           "Hand-installed hook found. Turning on replaces it and keeps a .bak.",
-          "Detaches the eGPU before sleep so the Ally can wake, and keeps the USB4 link awake. Press TB5 on the dock after waking, unless Keep dock linked is on.",
+          "Needed for sleep with the eGPU, its full Resizable BAR and Safe remove. Detaches the eGPU before sleep so the Ally can wake, and keeps the USB4 link awake. Kept across SteamOS updates, with LACT's settings. Press TB5 on the dock after waking, unless Keep dock linked is on.",
         ))}
         bottomSeparator={installed ? "standard" : "none"}
         onChange={on => askPassword(password => { void change(on, password); })}
