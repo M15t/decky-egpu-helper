@@ -671,14 +671,55 @@ def game_names(steamapps):
     return names
 
 
+def shortcuts(steam):
+    """Name and last play time per app ID of every non-Steam shortcut, from the binary shortcuts.vdf."""
+    found = {}
+    for path in steam.glob("userdata/*/config/shortcuts.vdf"):
+        # appid is each shortcut's first field, so each part after the split holds one shortcut.
+        for part in path.read_bytes().split(b"\x02appid\x00")[1:]:
+            name = re.search(rb"\x01AppName\x00([^\x00]*)\x00", part, re.IGNORECASE)
+            played = re.search(rb"\x02LastPlayTime\x00(.{4})", part, re.IGNORECASE | re.DOTALL)
+            found[str(int.from_bytes(part[:4], "little"))] = (
+                name and name.group(1).decode(errors="replace"),
+                int.from_bytes(played.group(1), "little") if played else 0,
+            )
+    return found
+
+
+def last_played(steam):
+    """Newest last play time per app ID: Steam games from localconfig.vdf, shortcuts from shortcuts.vdf."""
+    played = {}
+    for config in steam.glob("userdata/*/config/localconfig.vdf"):
+        try:
+            text = config.read_text(errors="replace")
+        except OSError:
+            continue
+        # [^{}] keeps a match inside one app's block: an app can be missed, never misattributed.
+        for appid, stamp in re.findall(r'"(\d+)"\s*\{[^{}]*?"LastPlayed"\s*"(\d+)"', text):
+            played[appid] = max(played.get(appid, 0), int(stamp))
+    for appid, (_, stamp) in shortcuts(steam).items():
+        if stamp:
+            played[appid] = max(played.get(appid, 0), stamp)
+    return played
+
+
+def removed_shortcut(appid, shortcut_ids):
+    # Steam sets the top bit in a shortcut's app ID, and keeps its shader cache after the shortcut is removed.
+    return int(appid) >= 1 << 31 and appid not in shortcut_ids
+
+
 def shader_info(swap):
     """Shader copies per GPU profile and per game, across every Steam library."""
     libraries = swap.libraries()
     active = next((p for p in (linked_profile(swap, lib) for lib in libraries) if p), None)
     chips = swap.chip_names()
+    played = last_played(swap.STEAM)
+    linked = shortcuts(swap.STEAM)
+    # A game's cache can sit in another library than its manifest.
+    names = {appid: name for appid, (name, _) in linked.items() if name}
+    names |= {appid: name for steamapps in libraries for appid, name in game_names(steamapps).items()}
     totals, games = {}, {}
     for steamapps in libraries:
-        names = game_names(steamapps)
         for folder in steamapps.glob("shadercache.*"):
             profile = folder.name.removeprefix("shadercache.")
             if folder.is_symlink() or not folder.is_dir() or not re.fullmatch(swap.PROFILE, profile):
@@ -688,7 +729,10 @@ def shader_info(swap):
                     continue
                 size = dir_size(game)
                 totals[profile] = totals.get(profile, 0) + size
-                entry = games.setdefault(game.name, {"appid": game.name, "name": names.get(game.name) or f"App {game.name}", "sizes": {}})
+                entry = games.setdefault(game.name, {
+                    "appid": game.name, "name": names.get(game.name) or f"App {game.name}",
+                    "last_played": played.get(game.name), "removed": removed_shortcut(game.name, linked), "sizes": {},
+                })
                 entry["sizes"][profile] = entry["sizes"].get(profile, 0) + size
     profiles = sorted(set(totals) | ({active} if active else set()), key=lambda p: (p != active, p))
     return {
@@ -724,6 +768,24 @@ def delete_inactive_shaders(swap, appid):
             if game.is_dir() and not game.is_symlink():
                 freed += dir_size(game)
                 shutil.rmtree(game)
+    return freed
+
+
+def delete_stale_shaders(swap, days):
+    """Delete every GPU's shader copy of each game last run more than `days` days ago, or of a removed shortcut."""
+    played = last_played(swap.STEAM)
+    linked = shortcuts(swap.STEAM)
+    cutoff = time.time() - days * 86400
+    freed = 0
+    for steamapps in swap.libraries():
+        for folder in steamapps.glob("shadercache.*"):
+            if folder.is_symlink() or not folder.is_dir() or not re.fullmatch(swap.PROFILE, folder.name.removeprefix("shadercache.")):
+                continue
+            for game in folder.iterdir():
+                stale = 0 < played.get(game.name, 0) < cutoff or game.name.isdigit() and removed_shortcut(game.name, linked)
+                if stale and game.is_dir() and not game.is_symlink():
+                    freed += dir_size(game)
+                    shutil.rmtree(game)
     return freed
 
 
@@ -900,6 +962,8 @@ class Plugin:
         # None until the first poll, so a GPU already up when the plugin loads is no arrival.
         self._egpu_ready = None
         self._switch_due = None
+        # Nodes that got their one rebar from this process.
+        self._rebar_tried = set()
         self._egpu_displayed = False
         self._egpu_lost_at = None
         self._tv_task = None
@@ -1068,6 +1132,12 @@ class Plugin:
         freed = await asyncio.to_thread(lambda: delete_inactive_shaders(swap_script(self._home), appid))
         return {"freed": freed}
 
+    async def delete_stale_shaders(self, days):
+        if type(days) is not int or days < 1:
+            raise ValueError("days must be a positive integer")
+        freed = await asyncio.to_thread(lambda: delete_stale_shaders(swap_script(self._home), days))
+        return {"freed": freed}
+
     async def set_shader_swap(self, enabled):
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
@@ -1185,7 +1255,8 @@ class Plugin:
     async def _auto_switch_tick(self):
         # Track sysfs nodes, not presence: across sleep the eGPU can be gone for
         # less than one poll.
-        ready = {device["node"] for device in await asyncio.to_thread(gpu_status) if gpu_ready(device)}
+        devices = [device for device in await asyncio.to_thread(gpu_status) if gpu_ready(device)]
+        ready = {device["node"] for device in devices}
         if self._egpu_displayed and not ready:
             self._egpu_lost_at = time.monotonic()
         elif ready:
@@ -1203,19 +1274,29 @@ class Plugin:
         elif self._egpu_ready is not None and not ready <= self._egpu_ready:
             self._switch_due = time.monotonic() + AUTO_SWITCH_SETTLE_SEC
         self._egpu_ready = ready
-        if self._switch_due is None or time.monotonic() < self._switch_due:
+        # A card that arrived outside Game Mode, or before this process started, can still have a small BAR.
+        small = {d["node"] for d in devices if (d.get("bar") or 0) < (d.get("bar_max") or 0)} - self._rebar_tried
+        settling = self._switch_due is not None and time.monotonic() < self._switch_due
+        if settling or (self._switch_due is None and not small):
             return
         if not self._settings.get("auto_switch"):
             self._switch_due = None
             return
         if await asyncio.to_thread(game_running):
             return
-        self._switch_due = None
         autofix = await unit_status(SERVICE)
         if autofix.get("ActiveState") in ("activating", "deactivating") or autofix_restarted_recently():
-            return  # The boot-time auto-fix is handling this arrival.
-        if await resize_egpu_bar():
-            return  # The card is coming back with a full BAR; that arrival is handled next.
+            self._switch_due = None
+            return  # The boot-time auto-fix is handling this arrival; a small BAR is retried after it.
+        # rebar refuses outside Game Mode, and that refusal uses up its one try for this arrival.
+        if (await unit_status(TARGET)).get("ActiveState") == "active":
+            self._rebar_tried |= ready
+            if await resize_egpu_bar():
+                self._switch_due = None
+                return  # The card is coming back with a full BAR; that arrival is handled next.
+        if self._switch_due is None:
+            return  # No arrival, only a small BAR that waits for Game Mode.
+        self._switch_due = None
         # rebar may have restarted the session on the eGPU already.
         if await asyncio.to_thread(egpu_displays):
             return

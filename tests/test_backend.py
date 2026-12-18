@@ -817,6 +817,8 @@ class AutoSwitchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.gpus = []
         self.game = False
+        self.game_mode = True
+        self.autofix = "inactive"
         self.now = 100.0
         self.plugin = main.Plugin()
         self.plugin._settings = {"auto_switch": True}
@@ -829,7 +831,8 @@ class AutoSwitchTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "game_running", side_effect=lambda: self.game),
             patch.object(main, "time", SimpleNamespace(monotonic=lambda: self.now, time=time.time)),
             patch.object(main, "autofix_marker", return_value=self.marker),
-            patch.object(main, "unit_status", new=AsyncMock(return_value={"ActiveState": "inactive"})),
+            patch.object(main, "unit_status", new=AsyncMock(side_effect=lambda unit: {
+                "ActiveState": ("active" if self.game_mode else "inactive") if unit == main.TARGET else self.autofix})),
             patch.object(self.plugin, "restart_gamescope", new=self.restart),
             patch.object(main, "resize_egpu_bar", new=AsyncMock(return_value=False)),
         ]
@@ -941,6 +944,32 @@ class AutoSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.restart.assert_awaited_once()
         self.assertEqual(main.resize_egpu_bar.await_count, 2)
 
+    async def test_small_bar_from_desktop_mode_is_resized_once_in_game_mode(self):
+        self.game_mode = False
+        await self.tick()
+        self.plug()
+        self.gpus[0].update(bar=256 << 20, bar_max=16 << 30)
+        for _ in range(3):
+            await self.tick(main.AUTO_SWITCH_SETTLE_SEC)
+        main.resize_egpu_bar.assert_not_awaited()
+        self.game_mode = True
+        for _ in range(3):
+            await self.tick()
+        main.resize_egpu_bar.assert_awaited_once()
+        self.restart.assert_awaited_once()  # Only the arrival in Desktop Mode tried a restart.
+
+    async def test_small_bar_seen_at_plugin_start_waits_for_the_game_to_end(self):
+        self.game = True
+        self.plug()
+        self.gpus[0].update(bar=256 << 20, bar_max=16 << 30)
+        await self.tick()
+        main.resize_egpu_bar.assert_not_awaited()
+        self.game = False
+        await self.tick()
+        await self.tick()
+        main.resize_egpu_bar.assert_awaited_once()
+        self.restart.assert_not_awaited()  # Not an arrival, so no switch either.
+
     async def test_no_restart_when_the_session_already_shows_on_the_egpu(self):
         await self.tick()
         self.plug()
@@ -987,7 +1016,7 @@ class AutoSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.restart.assert_not_awaited()
 
     async def test_leaves_boot_arrival_to_running_autofix(self):
-        main.unit_status.return_value = {"ActiveState": "activating"}
+        self.autofix = "activating"
         await self.tick()
         self.plug()
         await self.tick()

@@ -1,5 +1,5 @@
 import { callable, definePlugin, toaster } from "@decky/api";
-import { ButtonItem, ConfirmModal, DialogButton, Field, Focusable, PanelSection, PanelSectionRow, TextField, ToggleField, showModal } from "@decky/ui";
+import { ButtonItem, ConfirmModal, DialogButton, DropdownItem, Field, Focusable, PanelSection, PanelSectionRow, TextField, ToggleField, showModal } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import { BsGpuCard } from "react-icons/bs";
 
@@ -39,7 +39,7 @@ type ShaderStatus = { state: InstallState };
 type ShaderInfo = {
   active: string | null;
   profiles: { id: string; label: string; bytes: number }[];
-  games: { appid: string; name: string; sizes: Record<string, number> }[];
+  games: { appid: string; name: string; last_played: number | null; removed: boolean; sizes: Record<string, number> }[];
 };
 
 const getStatus = callable<[], Status>("get_status");
@@ -65,6 +65,7 @@ const getShaderStatus = callable<[], ShaderStatus>("get_shader_status");
 const setShaderSwap = callable<[boolean], ShaderStatus>("set_shader_swap");
 const getShaderInfo = callable<[], ShaderInfo>("get_shader_info");
 const deleteInactiveShaders = callable<[string], { freed: number }>("delete_inactive_shaders");
+const deleteStaleShaders = callable<[number], { freed: number }>("delete_stale_shaders");
 const getVersion = callable<[], string>("get_version");
 const formatBar = (bytes: number) => bytes >= 2 ** 30 ? `${bytes / 2 ** 30} GB` : `${bytes / 2 ** 20} MB`;
 const formatBytes = (bytes: number) =>
@@ -477,9 +478,26 @@ function ShadersPage({ tick }: { tick: number }) {
     }
   };
 
+  const [days, setDays] = useState(7);
+  const removeStale = async () => {
+    setBusy(true);
+    try {
+      const { freed } = await deleteStaleShaders(days);
+      toaster.toast({ title: "eGPU Helper", body: `Freed ${formatBytes(freed)}` });
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(false);
+      void load();
+    }
+  };
+
   const label = (id: string) => info?.profiles.find(p => p.id === id)?.label ?? id;
   const inactiveBytes = (game: ShaderInfo["games"][number]) =>
     Object.entries(game.sizes).filter(([id]) => id !== info?.active).reduce((sum, [, bytes]) => sum + bytes, 0);
+  const daysAgo = (stamp: number) => Math.floor((Date.now() / 1000 - stamp) / 86400);
+  const stale = info?.games.filter(game => game.removed || (game.last_played !== null && daysAgo(game.last_played) >= days)) ?? [];
+  const staleBytes = stale.reduce((sum, game) => sum + Object.values(game.sizes).reduce((a, b) => a + b, 0), 0);
 
   return (
     <>
@@ -503,14 +521,43 @@ function ShadersPage({ tick }: { tick: number }) {
       </PanelSection>
       {info && info.games.length > 0 && (
         <PanelSection title="Per game">
+          <PanelSectionRow>
+            <DropdownItem
+              label="Not played for"
+              rgOptions={[7, 30, 90].map(n => ({ data: n, label: `${n} days` }))}
+              selectedOption={days}
+              onChange={option => setDays(option.data)}
+              bottomSeparator="none"
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              description="Uses each game's last play time in Steam. Caches of removed non-Steam shortcuts always count. Games never played are kept."
+              disabled={busy || stale.length === 0}
+              onClick={() => showModal(
+                <ConfirmModal
+                  strTitle={`Delete shaders of ${stale.length} games?`}
+                  strDescription={`Frees ${formatBytes(staleBytes)} from every GPU, including the one in use, for: ${stale.map(game => game.name).join(", ")}. Steam downloads or rebuilds them the next time each game runs, which can stutter at first.`}
+                  strOKButtonText="Delete"
+                  strCancelButtonText="Cancel"
+                  bDestructiveWarning
+                  onOK={() => { void removeStale(); }}
+                />,
+              )}
+            >
+              {stale.length ? `Delete ${stale.length} games (${formatBytes(staleBytes)})` : "No game to clean up"}
+            </ButtonItem>
+          </PanelSectionRow>
           {info.games.map(game => {
             const spare = inactiveBytes(game);
+            const played = game.removed ? ["shortcut removed"] : game.last_played === null ? [] : [`played ${daysAgo(game.last_played)}d ago`];
             return (
               <PanelSectionRow key={game.appid}>
                 <ButtonItem
                   layout="below"
                   label={game.name}
-                  description={Object.entries(game.sizes).map(([id, bytes]) => `${label(id)}: ${formatBytes(bytes)}`).join(" · ")}
+                  description={[...Object.entries(game.sizes).map(([id, bytes]) => `${label(id)}: ${formatBytes(bytes)}`), ...played].join(" · ")}
                   disabled={busy || spare === 0}
                   onClick={() => showModal(
                     <ConfirmModal

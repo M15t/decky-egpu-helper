@@ -161,7 +161,10 @@ removes the dock's empty downstream ports and the card, and rescans only the car
 bridge; amdgpu then resizes the BAR on the fresh probe. The Game Mode session on the
 built-in GPU can hold the eGPU too; then `rebar` stops SDDM until the card is back, so
 the session starts once, directly on the eGPU, instead of restarting on the built-in
-GPU first. A session outside Game Mode is left alone and the BAR stays small.
+GPU first. Outside Game Mode (Desktop Mode) `rebar` would be refused, so Auto-switch
+waits: once Game Mode is active and no game runs, it runs `rebar` for a card whose
+BAR is still small. That also covers a card seen when the plugin starts, as after
+switching from Desktop Mode, which restarts Decky.
 Otherwise the card's return counts as a new arrival and Auto-switch restarts
 Gamescope once, onto the eGPU. `rebar` acts only when BAR 0 is below the
 largest size the card supports, and once per dock arrival, so a failed resize is not
@@ -264,6 +267,15 @@ The **Shaders** tab shows the active GPU, the size of each GPU's copy, and each
 game's size per GPU (names come from `appmanifest_*.acf`). **Delete unused**
 removes one game's copies for every GPU except the active one, after
 confirmation. It never touches the active copy, which Steam is using.
+
+**Not played for** (7, 30 or 90 days) with its delete button removes every GPU's
+copy, the active one included, of each game Steam last ran longer ago than that.
+The time comes from `LastPlayed` in `userdata/*/config/localconfig.vdf`, or for
+non-Steam shortcuts from `LastPlayTime` in `userdata/*/config/shortcuts.vdf`.
+Games never played are kept. Steam keeps a shortcut's shader cache after the
+shortcut is removed, so the cache of a shortcut app ID (top bit set) that no
+`shortcuts.vdf` lists any more is always deleted. Steam downloads or rebuilds the
+deleted shaders the next time the game runs, which can stutter at first.
 
 Turning it off removes the drop-in and script. Steam keeps using the last
 profile's folder through the symlink. To merge it back into a plain folder,

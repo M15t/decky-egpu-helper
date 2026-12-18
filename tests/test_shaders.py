@@ -2,6 +2,7 @@ import importlib.util
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -214,8 +215,73 @@ class ShaderManageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info["active"], "egpu-73ff")
         self.assertEqual([(p["id"], p["bytes"]) for p in info["profiles"]], [("egpu-73ff", 3500), ("igpu", 1000)])
         self.assertEqual(info["profiles"][1]["label"], "Built-in GPU")
-        self.assertEqual(info["games"][0], {"appid": "1243830", "name": "Cyberpunk 2077", "sizes": {"egpu-73ff": 3000, "igpu": 1000}})
+        self.assertEqual(info["games"][0], {"appid": "1243830", "name": "Cyberpunk 2077", "last_played": None,
+                                            "removed": False, "sizes": {"egpu-73ff": 3000, "igpu": 1000}})
         self.assertEqual(info["games"][1]["name"], "App 589360")
+
+    def write_last_played(self, **days_ago):
+        now = int(time.time())
+        apps = "".join(f'\t"{appid.removeprefix("app")}"\n\t{{\n\t\t"LastPlayed"\t\t"{now - days * 86400}"\n\t}}\n'
+                       for appid, days in days_ago.items())
+        config = self.plugin._home / ".local/share/Steam/userdata/42/config/localconfig.vdf"
+        config.parent.mkdir(parents=True)
+        config.write_text(f'"UserLocalConfigStore"\n{{\n"apps"\n{{\n{apps}}}\n}}\n')
+
+    async def test_info_reports_when_steam_last_ran_each_game(self):
+        self.write_last_played(app1243830=3)
+        games = {game["appid"]: game for game in (await self.plugin.get_shader_info())["games"]}
+        self.assertAlmostEqual(games["1243830"]["last_played"], time.time() - 3 * 86400, delta=60)
+        self.assertIsNone(games["589360"]["last_played"])
+
+    async def test_delete_stale_removes_every_copy_of_games_not_played_recently(self):
+        self.write_last_played(app1243830=8, app589360=6)
+        self.assertEqual(await self.plugin.delete_stale_shaders(7), {"freed": 4000})
+        self.assertFalse((self.steamapps / "shadercache.egpu-73ff/1243830").exists())
+        self.assertFalse((self.steamapps / "shadercache.igpu/1243830").exists())
+        self.assertTrue((self.steamapps / "shadercache.egpu-73ff/589360").is_dir())
+
+    async def test_delete_stale_keeps_games_without_a_last_played_time(self):
+        self.assertEqual(await self.plugin.delete_stale_shaders(1), {"freed": 0})
+        self.assertTrue((self.steamapps / "shadercache.igpu/1243830").is_dir())
+
+    def add_shortcut_caches(self, **days_ago):
+        """Shortcuts in a binary shortcuts.vdf (None: never played), each with a 100-byte cache."""
+        now = int(time.time())
+        entries = b""
+        for index, (appid, days) in enumerate(days_ago.items()):
+            stamp = 0 if days is None else now - days * 86400
+            entries += (f"\x00{index}\x00".encode() + b"\x02appid\x00" + int(appid[3:]).to_bytes(4, "little")
+                        + b"\x01AppName\x00Game " + appid[3:].encode() + b"\x00"
+                        + b"\x02LastPlayTime\x00" + stamp.to_bytes(4, "little") + b"\x08")
+        config = self.plugin._home / ".local/share/Steam/userdata/42/config/shortcuts.vdf"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_bytes(b"\x00shortcuts\x00" + entries + b"\x08\x08")
+        for appid in [*days_ago, "app4248032209"]:
+            game = self.steamapps / "shadercache.egpu-73ff" / appid[3:]
+            game.mkdir()
+            (game / "cache").write_bytes(b"x" * 100)
+
+    async def test_shortcuts_get_their_name_and_last_play_time(self):
+        self.add_shortcut_caches(app3604705278=3)
+        games = {game["appid"]: game for game in (await self.plugin.get_shader_info())["games"]}
+        self.assertEqual(games["3604705278"]["name"], "Game 3604705278")
+        self.assertAlmostEqual(games["3604705278"]["last_played"], time.time() - 3 * 86400, delta=60)
+        self.assertFalse(games["3604705278"]["removed"])
+        self.assertTrue(games["4248032209"]["removed"])
+
+    async def test_delete_stale_cleans_old_and_removed_shortcuts(self):
+        self.add_shortcut_caches(app3604705278=8, app3073301108=None, app3337928718=1)
+        self.assertEqual(await self.plugin.delete_stale_shaders(7), {"freed": 200})
+        cache = self.steamapps / "shadercache.egpu-73ff"
+        self.assertFalse((cache / "3604705278").exists())
+        self.assertFalse((cache / "4248032209").exists())
+        self.assertTrue((cache / "3073301108").is_dir())
+        self.assertTrue((cache / "3337928718").is_dir())
+
+    async def test_delete_stale_rejects_bad_days(self):
+        for days in (0, -7, "7", 7.5, True):
+            with self.subTest(days=days), self.assertRaises(ValueError):
+                await self.plugin.delete_stale_shaders(days)
 
     async def test_delete_removes_only_inactive_copies(self):
         result = await self.plugin.delete_inactive_shaders("1243830")
