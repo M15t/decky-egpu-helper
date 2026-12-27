@@ -26,6 +26,8 @@ AUTO_SWITCH_SETTLE_SEC = 3
 AUTOFIX_GRACE_SEC = 30
 # How long after losing a displaying eGPU a stuck Steam shutdown is cut short.
 EGPU_LOST_WINDOW_SEC = 120
+# A BAR resize or a resume also takes the card away for some seconds; only a longer absence is a loss.
+EGPU_GONE_NOTICE_SEC = 15
 STEAM_UNIT = "steam-launcher.service"
 RADEON_BRACKET = re.compile(r"\[([^\]]*Radeon[^\]]*)\]", re.IGNORECASE)
 
@@ -686,6 +688,26 @@ def shortcuts(steam):
     return found
 
 
+def vdf_last_played(text):
+    """(app ID, LastPlayed) pairs of a text VDF. An app's block can hold nested blocks before LastPlayed."""
+    blocks, key = [], None
+    for match in re.finditer(r'"((?:\\.|[^"\\])*)"|[{}]', text):
+        token = match.group(0)
+        if token == "{":
+            blocks.append(key)
+            key = None
+        elif token == "}":
+            if blocks:
+                blocks.pop()
+            key = None
+        elif key is None:
+            key = match.group(1)
+        else:
+            if key == "LastPlayed" and blocks and (blocks[-1] or "").isdigit() and match.group(1).isdigit():
+                yield blocks[-1], int(match.group(1))
+            key = None
+
+
 def last_played(steam):
     """Newest last play time per app ID: Steam games from localconfig.vdf, shortcuts from shortcuts.vdf."""
     played = {}
@@ -694,9 +716,8 @@ def last_played(steam):
             text = config.read_text(errors="replace")
         except OSError:
             continue
-        # [^{}] keeps a match inside one app's block: an app can be missed, never misattributed.
-        for appid, stamp in re.findall(r'"(\d+)"\s*\{[^{}]*?"LastPlayed"\s*"(\d+)"', text):
-            played[appid] = max(played.get(appid, 0), int(stamp))
+        for appid, stamp in vdf_last_played(text):
+            played[appid] = max(played.get(appid, 0), stamp)
     for appid, (_, stamp) in shortcuts(steam).items():
         if stamp:
             played[appid] = max(played.get(appid, 0), stamp)
@@ -706,6 +727,11 @@ def last_played(steam):
 def removed_shortcut(appid, shortcut_ids):
     # Steam sets the top bit in a shortcut's app ID, and keeps its shader cache after the shortcut is removed.
     return int(appid) >= 1 << 31 and appid not in shortcut_ids
+
+
+def game_installed(libraries, appid, shortcut_ids):
+    # A library on an unplugged drive is not listed, so its games look uninstalled.
+    return appid in shortcut_ids or any((lib / f"appmanifest_{appid}.acf").exists() for lib in libraries)
 
 
 def shader_info(swap):
@@ -731,7 +757,8 @@ def shader_info(swap):
                 totals[profile] = totals.get(profile, 0) + size
                 entry = games.setdefault(game.name, {
                     "appid": game.name, "name": names.get(game.name) or f"App {game.name}",
-                    "last_played": played.get(game.name), "removed": removed_shortcut(game.name, linked), "sizes": {},
+                    "last_played": played.get(game.name), "removed": removed_shortcut(game.name, linked),
+                    "installed": game_installed(libraries, game.name, linked), "sizes": {},
                 })
                 entry["sizes"][profile] = entry["sizes"].get(profile, 0) + size
     profiles = sorted(set(totals) | ({active} if active else set()), key=lambda p: (p != active, p))
@@ -763,6 +790,25 @@ def delete_inactive_shaders(swap, appid):
         for folder in steamapps.glob("shadercache.*"):
             profile = folder.name.removeprefix("shadercache.")
             if profile == active or folder.is_symlink() or not re.fullmatch(swap.PROFILE, profile):
+                continue
+            game = folder / appid
+            if game.is_dir() and not game.is_symlink():
+                freed += dir_size(game)
+                shutil.rmtree(game)
+    return freed
+
+
+def delete_uninstalled_shaders(swap, appid):
+    """Delete every GPU's shader copy of one game that is no longer installed."""
+    if not re.fullmatch(r"\d{1,10}", appid):
+        raise ValueError("Invalid app ID")
+    libraries = swap.libraries()
+    if game_installed(libraries, appid, shortcuts(swap.STEAM)):
+        raise RuntimeError("This game is installed.")
+    freed = 0
+    for steamapps in libraries:
+        for folder in steamapps.glob("shadercache.*"):
+            if folder.is_symlink() or not re.fullmatch(swap.PROFILE, folder.name.removeprefix("shadercache.")):
                 continue
             game = folder / appid
             if game.is_dir() and not game.is_symlink():
@@ -966,6 +1012,11 @@ class Plugin:
         self._rebar_tried = set()
         self._egpu_displayed = False
         self._egpu_lost_at = None
+        self._egpu_gone_at = None
+        self._ejected = False
+        # Toasts the frontend has yet to fetch, and the kinds already raised for this arrival.
+        self._notices = {}
+        self._noticed = set()
         self._tv_task = None
         self._tv_note = None
         self._eject_task = None
@@ -1081,8 +1132,11 @@ class Plugin:
             output, _ = await process.communicate()
             self._eject_note = "Safe to unplug" if process.returncode == 0 else (
                 output.decode(errors="replace").strip().splitlines() or ["Safe remove failed"])[-1]
+            if process.returncode != 0:
+                self._ejected = False
 
         self._eject_note = None
+        self._ejected = True
         self._eject_task = asyncio.create_task(run())
         return {"message": "Removing the eGPU. Unplug the dock once the built-in screen shows Steam."}
 
@@ -1130,6 +1184,12 @@ class Plugin:
         if type(appid) is not str:
             raise ValueError("appid must be a string")
         freed = await asyncio.to_thread(lambda: delete_inactive_shaders(swap_script(self._home), appid))
+        return {"freed": freed}
+
+    async def delete_uninstalled_shaders(self, appid):
+        if type(appid) is not str:
+            raise ValueError("appid must be a string")
+        freed = await asyncio.to_thread(lambda: delete_uninstalled_shaders(swap_script(self._home), appid))
         return {"freed": freed}
 
     async def delete_stale_shaders(self, days):
@@ -1244,6 +1304,18 @@ class Plugin:
             self._settings = settings
         return await self.get_auto_switch()
 
+    def _notify(self, kind, text):
+        if self._settings.get("auto_switch") and kind not in self._noticed:
+            self._noticed.add(kind)
+            self._notices[kind] = text
+
+    async def take_notices(self):
+        # Losing the eGPU or switching to it restarts Steam, so toasts wait here until its UI is back.
+        if time.monotonic() < self._cooldown_until:
+            return []
+        notices, self._notices = list(self._notices.values()), {}
+        return notices
+
     async def _auto_switch_loop(self):
         while True:
             await asyncio.sleep(AUTO_SWITCH_POLL_SEC)
@@ -1264,6 +1336,17 @@ class Plugin:
         # Boot, a replug and every resume (the sleep hook re-adds the card) count as arrivals.
         if ready and (self._egpu_ready is None or not ready <= self._egpu_ready):
             self._wake_tv()
+            self._notices.clear()
+            self._noticed.clear()
+            self._ejected = False
+        if ready:
+            self._egpu_gone_at = None
+        elif self._egpu_ready and not self._ejected:
+            self._egpu_gone_at = time.monotonic()
+        elif self._egpu_gone_at is not None and time.monotonic() - self._egpu_gone_at >= EGPU_GONE_NOTICE_SEC:
+            self._egpu_gone_at = None
+            self._notices.clear()
+            self._notify("lost", "eGPU disconnected. If the dock is still plugged in, press its TB5 button.")
         self._egpu_displayed = bool(ready) and await asyncio.to_thread(egpu_displays)
         try:
             await self._end_stuck_steam()
@@ -1275,7 +1358,11 @@ class Plugin:
             self._switch_due = time.monotonic() + AUTO_SWITCH_SETTLE_SEC
         self._egpu_ready = ready
         # A card that arrived outside Game Mode, or before this process started, can still have a small BAR.
-        small = {d["node"] for d in devices if (d.get("bar") or 0) < (d.get("bar_max") or 0)} - self._rebar_tried
+        small = {d["node"] for d in devices if (d.get("bar") or 0) < (d.get("bar_max") or 0)}
+        if small & self._rebar_tried:
+            self._notify("bar", "Resizable BAR is not at full size, so games may run slower. "
+                                "Reboot with the dock connected to try again.")
+        small -= self._rebar_tried
         settling = self._switch_due is not None and time.monotonic() < self._switch_due
         if settling or (self._switch_due is None and not small):
             return
@@ -1283,7 +1370,10 @@ class Plugin:
             self._switch_due = None
             return
         if await asyncio.to_thread(game_running):
+            if self._switch_due is not None:
+                self._notify("waiting", "eGPU is ready. Switching after you exit the game.")
             return
+        self._notices.pop("waiting", None)
         autofix = await unit_status(SERVICE)
         if autofix.get("ActiveState") in ("activating", "deactivating") or autofix_restarted_recently():
             self._switch_due = None

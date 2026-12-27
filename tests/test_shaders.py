@@ -216,8 +216,21 @@ class ShaderManageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(p["id"], p["bytes"]) for p in info["profiles"]], [("egpu-73ff", 3500), ("igpu", 1000)])
         self.assertEqual(info["profiles"][1]["label"], "Built-in GPU")
         self.assertEqual(info["games"][0], {"appid": "1243830", "name": "Cyberpunk 2077", "last_played": None,
-                                            "removed": False, "sizes": {"egpu-73ff": 3000, "igpu": 1000}})
+                                            "removed": False, "installed": True, "sizes": {"egpu-73ff": 3000, "igpu": 1000}})
         self.assertEqual(info["games"][1]["name"], "App 589360")
+        self.assertFalse(info["games"][1]["installed"])
+
+    async def test_delete_uninstalled_removes_the_active_copy_too(self):
+        self.assertEqual(await self.plugin.delete_uninstalled_shaders("589360"), {"freed": 500})
+        self.assertFalse((self.steamapps / "shadercache.egpu-73ff/589360").exists())
+
+    async def test_delete_uninstalled_refuses_installed_games_shortcuts_and_paths(self):
+        self.add_shortcut_caches(app3604705278=3)
+        for appid, error in (("1243830", RuntimeError), ("3604705278", RuntimeError), ("../igpu", ValueError), ("", ValueError)):
+            with self.subTest(appid=appid), self.assertRaises(error):
+                await self.plugin.delete_uninstalled_shaders(appid)
+        self.assertTrue((self.steamapps / "shadercache.egpu-73ff/1243830").is_dir())
+        self.assertTrue((self.steamapps / "shadercache.egpu-73ff/3604705278").is_dir())
 
     def write_last_played(self, **days_ago):
         now = int(time.time())
@@ -226,6 +239,11 @@ class ShaderManageTests(unittest.IsolatedAsyncioTestCase):
         config = self.plugin._home / ".local/share/Steam/userdata/42/config/localconfig.vdf"
         config.parent.mkdir(parents=True)
         config.write_text(f'"UserLocalConfigStore"\n{{\n"apps"\n{{\n{apps}}}\n}}\n')
+
+    async def test_last_played_is_read_past_nested_blocks(self):
+        text = r'''"apps" { "10" { "cloud" { "last_sync_state" "synchronized" } "LastPlayed" "111" }
+            "20" { "note" "a \" } b" } "30" { "LastPlayed" "333" "autocloud" { "LastPlayed" "9" } } }'''
+        self.assertEqual(list(main.vdf_last_played(text)), [("10", 111), ("30", 333)])
 
     async def test_info_reports_when_steam_last_ran_each_game(self):
         self.write_last_played(app1243830=3)

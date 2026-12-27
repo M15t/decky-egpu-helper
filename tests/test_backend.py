@@ -908,6 +908,67 @@ class AutoSwitchTests(unittest.IsolatedAsyncioTestCase):
             wake.assert_called_once_with({"ip": "10.0.0.9", "key": "k"})
             self.assertEqual(self.plugin._tv_status()["note"], "TV switched to HDMI_1")
 
+    async def test_notice_while_a_game_delays_the_switch(self):
+        await self.tick()
+        self.game = True
+        self.plug()
+        for _ in range(4):
+            await self.tick()
+        notices = await self.plugin.take_notices()
+        self.assertEqual(len(notices), 1)
+        self.assertIn("exit the game", notices[0])
+        await self.tick()
+        self.assertEqual(await self.plugin.take_notices(), [])
+
+    async def test_waiting_notice_is_dropped_once_the_game_exits(self):
+        await self.tick()
+        self.game = True
+        self.plug()
+        for _ in range(4):
+            await self.tick()
+        self.game = False
+        await self.tick()
+        self.restart.assert_awaited_once()
+        self.assertEqual(await self.plugin.take_notices(), [])
+
+    async def test_notice_after_the_egpu_stays_gone(self):
+        self.plug()
+        await self.tick()
+        self.gpus = []
+        await self.tick()
+        self.assertEqual(await self.plugin.take_notices(), [])
+        await self.tick(main.EGPU_GONE_NOTICE_SEC)
+        self.plugin._cooldown_until = self.now + 5
+        self.assertEqual(await self.plugin.take_notices(), [])  # Steam is restarting; keep it.
+        self.now += 5
+        self.assertIn("disconnected", (await self.plugin.take_notices())[0])
+        await self.tick(main.EGPU_GONE_NOTICE_SEC)
+        self.assertEqual(await self.plugin.take_notices(), [])
+
+    async def test_no_lost_notice_for_a_short_absence_safe_remove_or_toggle_off(self):
+        for ejected, auto_switch, back in ((False, True, True), (True, True, False), (False, False, False)):
+            with self.subTest(ejected=ejected, auto_switch=auto_switch):
+                self.plugin._settings = {"auto_switch": auto_switch}
+                self.plug(node=self.now)
+                await self.tick()
+                self.plugin._ejected = ejected
+                self.gpus = []
+                await self.tick()
+                if back:
+                    self.plug(node=self.now)
+                await self.tick(main.EGPU_GONE_NOTICE_SEC)
+                self.assertEqual(await self.plugin.take_notices(), [])
+
+    async def test_notice_when_the_bar_stays_small(self):
+        self.plug()
+        self.gpus[0].update(bar=256 << 20, bar_max=16 << 30)
+        await self.tick()
+        self.assertEqual(await self.plugin.take_notices(), [])  # The resize gets its try first.
+        await self.tick()
+        self.assertIn("Resizable BAR", (await self.plugin.take_notices())[0])
+        await self.tick()
+        self.assertEqual(await self.plugin.take_notices(), [])
+
     async def test_arrival_restarts_once_after_settling(self):
         await self.tick()
         self.plug()

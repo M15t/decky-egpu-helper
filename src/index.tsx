@@ -39,7 +39,7 @@ type ShaderStatus = { state: InstallState };
 type ShaderInfo = {
   active: string | null;
   profiles: { id: string; label: string; bytes: number }[];
-  games: { appid: string; name: string; last_played: number | null; removed: boolean; sizes: Record<string, number> }[];
+  games: { appid: string; name: string; last_played: number | null; removed: boolean; installed: boolean; sizes: Record<string, number> }[];
 };
 
 const getStatus = callable<[], Status>("get_status");
@@ -61,10 +61,12 @@ const pairTv = callable<[], TvStatus>("pair_tv");
 const setTvWake = callable<[boolean], TvStatus>("set_tv_wake");
 const testTv = callable<[], TvStatus>("test_tv");
 const safeRemove = callable<[], { message: string }>("safe_remove");
+const takeNotices = callable<[], string[]>("take_notices");
 const getShaderStatus = callable<[], ShaderStatus>("get_shader_status");
 const setShaderSwap = callable<[boolean], ShaderStatus>("set_shader_swap");
 const getShaderInfo = callable<[], ShaderInfo>("get_shader_info");
 const deleteInactiveShaders = callable<[string], { freed: number }>("delete_inactive_shaders");
+const deleteUninstalledShaders = callable<[string], { freed: number }>("delete_uninstalled_shaders");
 const deleteStaleShaders = callable<[number], { freed: number }>("delete_stale_shaders");
 const getVersion = callable<[], string>("get_version");
 const formatBar = (bytes: number) => bytes >= 2 ** 30 ? `${bytes / 2 ** 30} GB` : `${bytes / 2 ** 20} MB`;
@@ -468,7 +470,7 @@ function ShadersPage({ tick }: { tick: number }) {
   const remove = async (game: ShaderInfo["games"][number]) => {
     setBusy(true);
     try {
-      const { freed } = await deleteInactiveShaders(game.appid);
+      const { freed } = await (game.installed ? deleteInactiveShaders : deleteUninstalledShaders)(game.appid);
       toaster.toast({ title: "eGPU Helper", body: `${game.name}: freed ${formatBytes(freed)}` });
     } catch (failure) {
       setError(errorText(failure));
@@ -496,8 +498,40 @@ function ShadersPage({ tick }: { tick: number }) {
   const inactiveBytes = (game: ShaderInfo["games"][number]) =>
     Object.entries(game.sizes).filter(([id]) => id !== info?.active).reduce((sum, [, bytes]) => sum + bytes, 0);
   const daysAgo = (stamp: number) => Math.floor((Date.now() / 1000 - stamp) / 86400);
-  const stale = info?.games.filter(game => game.removed || (game.last_played !== null && daysAgo(game.last_played) >= days)) ?? [];
-  const staleBytes = stale.reduce((sum, game) => sum + Object.values(game.sizes).reduce((a, b) => a + b, 0), 0);
+  const totalBytes = (game: ShaderInfo["games"][number]) => Object.values(game.sizes).reduce((a, b) => a + b, 0);
+  const isStale = (game: ShaderInfo["games"][number]) =>
+    game.removed || (game.last_played !== null && daysAgo(game.last_played) >= days);
+  const games = [...(info?.games ?? [])].sort((a, b) => totalBytes(b) - totalBytes(a));
+  const stale = games.filter(isStale);
+  const staleBytes = stale.reduce((sum, game) => sum + totalBytes(game), 0);
+
+  const showGame = (game: ShaderInfo["games"][number]) => {
+    const spare = game.installed ? inactiveBytes(game) : totalBytes(game);
+    showModal(
+      <ConfirmModal
+        strTitle={game.name}
+        strDescription={
+          <>
+            {Object.entries(game.sizes).map(([id, bytes]) => (
+              <div key={id}>{label(id)}{id === info?.active ? " (in use)" : ""}: {formatBytes(bytes)}</div>
+            ))}
+            <div style={{ marginTop: "12px" }}>
+              {!game.installed
+                ? `${game.removed ? "This shortcut was removed" : "This game is not installed"}. Deleting frees ${formatBytes(spare)} from every GPU.${game.removed ? "" : " If it is on a drive that is not connected, Steam downloads or rebuilds the shaders the next time it runs."}`
+                : spare
+                ? `Deleting frees ${formatBytes(spare)} from GPUs not in use now. The copy Steam is using stays. Steam should rebuild the deleted shaders when this game next runs on that GPU.`
+                : "Only the GPU in use has shaders for this game, so there is nothing unused to delete."}
+            </div>
+          </>
+        }
+        strOKButtonText={spare ? `Delete ${game.installed ? "unused" : "all"} (${formatBytes(spare)})` : "Close"}
+        strCancelButtonText="Cancel"
+        bAlertDialog={!spare}
+        bDestructiveWarning={spare > 0}
+        onOK={() => { if (spare) void remove(game); }}
+      />,
+    );
+  };
 
   return (
     <>
@@ -519,63 +553,61 @@ function ShadersPage({ tick }: { tick: number }) {
           </PanelSectionRow>
         )}
       </PanelSection>
-      {info && info.games.length > 0 && (
-        <PanelSection title="Per game">
-          <PanelSectionRow>
-            <DropdownItem
-              label="Not played for"
-              rgOptions={[7, 30, 90].map(n => ({ data: n, label: `${n} days` }))}
-              selectedOption={days}
-              onChange={option => setDays(option.data)}
-              bottomSeparator="none"
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ButtonItem
-              layout="below"
-              description="Uses each game's last play time in Steam. Caches of removed non-Steam shortcuts always count. Games never played are kept."
-              disabled={busy || stale.length === 0}
-              onClick={() => showModal(
-                <ConfirmModal
-                  strTitle={`Delete shaders of ${stale.length} games?`}
-                  strDescription={`Frees ${formatBytes(staleBytes)} from every GPU, including the one in use, for: ${stale.map(game => game.name).join(", ")}. Steam downloads or rebuilds them the next time each game runs, which can stutter at first.`}
-                  strOKButtonText="Delete"
-                  strCancelButtonText="Cancel"
-                  bDestructiveWarning
-                  onOK={() => { void removeStale(); }}
-                />,
-              )}
-            >
-              {stale.length ? `Delete ${stale.length} games (${formatBytes(staleBytes)})` : "No game to clean up"}
-            </ButtonItem>
-          </PanelSectionRow>
-          {info.games.map(game => {
-            const spare = inactiveBytes(game);
-            const played = game.removed ? ["shortcut removed"] : game.last_played === null ? [] : [`played ${daysAgo(game.last_played)}d ago`];
-            return (
+      {games.length > 0 && (
+        <>
+          <PanelSection title="Clean up">
+            <PanelSectionRow>
+              <DropdownItem
+                label="Not played for"
+                rgOptions={[7, 30, 90].map(n => ({ data: n, label: `${n} days` }))}
+                selectedOption={days}
+                onChange={option => setDays(option.data)}
+                bottomSeparator="none"
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                description={stale.length
+                  ? `${stale.length} ${stale.length === 1 ? "game" : "games"} marked Old below, on all GPUs. Removed shortcuts always count.`
+                  : "Games with no play time in Steam are kept."}
+                disabled={busy || stale.length === 0}
+                onClick={() => showModal(
+                  <ConfirmModal
+                    strTitle={`Delete shaders of ${stale.length} ${stale.length === 1 ? "game" : "games"}?`}
+                    strDescription={`Frees ${formatBytes(staleBytes)} from every GPU, including the one in use, for: ${stale.map(game => game.name).join(", ")}. Steam downloads or rebuilds them the next time each game runs, which can stutter at first.`}
+                    strOKButtonText="Delete"
+                    strCancelButtonText="Cancel"
+                    bDestructiveWarning
+                    onOK={() => { void removeStale(); }}
+                  />,
+                )}
+              >
+                {stale.length ? `Delete ${formatBytes(staleBytes)}…` : "No game to clean up"}
+              </ButtonItem>
+            </PanelSectionRow>
+          </PanelSection>
+          <PanelSection title={`Games (${games.length})`}>
+            {games.map(game => (
               <PanelSectionRow key={game.appid}>
-                <ButtonItem
-                  layout="below"
+                <Field
                   label={game.name}
-                  description={[...Object.entries(game.sizes).map(([id, bytes]) => `${label(id)}: ${formatBytes(bytes)}`), ...played].join(" · ")}
-                  disabled={busy || spare === 0}
-                  onClick={() => showModal(
-                    <ConfirmModal
-                      strTitle={`Delete unused shaders for ${game.name}?`}
-                      strDescription={`Frees ${formatBytes(spare)} from GPUs not in use now. The copy Steam is using stays. Steam should rebuild the deleted shaders when this game next runs on that GPU.`}
-                      strOKButtonText="Delete"
-                      strCancelButtonText="Cancel"
-                      bDestructiveWarning
-                      onOK={() => { void remove(game); }}
-                    />,
+                  description={joinMeta(
+                    game.removed ? "Shortcut removed" : game.last_played === null ? "No play time" : `Played ${daysAgo(game.last_played)}d ago`,
+                    !game.installed && !game.removed && "Not installed",
+                    isStale(game) && "Old",
                   )}
+                  disabled={busy}
+                  focusable
+                  highlightOnFocus
+                  onActivate={() => { if (!busy) showGame(game); }}
                 >
-                  {spare ? `Delete unused (${formatBytes(spare)})` : "Only the active GPU has shaders"}
-                </ButtonItem>
+                  {formatBytes(totalBytes(game))} ›
+                </Field>
               </PanelSectionRow>
-            );
-          })}
-        </PanelSection>
+            ))}
+          </PanelSection>
+        </>
       )}
     </>
   );
@@ -753,8 +785,18 @@ function Content() {
   );
 }
 
-export default definePlugin(() => ({
-  name: "eGPU Helper",
-  content: <Content />,
-  icon: <BsGpuCard />,
-}));
+export default definePlugin(() => {
+  // Polled, not pushed: the backend holds a notice until Steam is back after a Gamescope restart.
+  const timer = setInterval(() => {
+    takeNotices().then(
+      notices => notices.forEach(body => toaster.toast({ title: "eGPU Helper", body })),
+      () => {},
+    );
+  }, 3000);
+  return {
+    name: "eGPU Helper",
+    content: <Content />,
+    icon: <BsGpuCard />,
+    onDismount: () => clearInterval(timer),
+  };
+});

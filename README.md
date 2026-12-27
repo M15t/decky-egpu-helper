@@ -93,6 +93,10 @@ The backend checks every 2 seconds whether an eGPU's `amdgpu` driver has bound.
 When one arrives, it waits 3 seconds for DRM to settle, then restarts
 `gamescope-session.target` once, the same way the Restart button does.
 
+- With the toggle on, a toast tells you when the switch waits for a game to
+  exit, when the eGPU has been gone for 15 seconds (not after Safe remove), and
+  when the BAR stays small after a resize attempt. Each shows once per arrival.
+  Toasts raised while Steam restarts appear once it is back.
 - A GPU that is already up when the plugin loads is not an arrival. The
   auto-fix handles boot, so auto-switch also stands down while the auto-fix
   unit runs and for 30 seconds after it touches its marker.
@@ -263,13 +267,17 @@ next Gamescope start.
   (`journalctl --user -u gamescope-session -b | grep egpu-shader-swap`) and never
   stop the session.
 
-The **Shaders** tab shows the active GPU, the size of each GPU's copy, and each
-game's size per GPU (names come from `appmanifest_*.acf`). **Delete unused**
-removes one game's copies for every GPU except the active one, after
-confirmation. It never touches the active copy, which Steam is using.
+The **Shaders** tab shows the active GPU, the size of each GPU's copy, and a
+**Games** list, largest first (names come from `appmanifest_*.acf`). Select a game
+for its size per GPU and **Delete unused**, which removes its copies for every GPU
+except the active one, after confirmation. It never touches the active copy, which
+Steam is using. For a game marked **Not installed** (no manifest in any connected
+library) or a removed shortcut, **Delete all** removes every copy. Clean up does not
+count a game as old just because it is not installed: its drive may be unplugged.
 
-**Not played for** (7, 30 or 90 days) with its delete button removes every GPU's
+**Clean up → Not played for** (7, 30 or 90 days) with its delete button removes every GPU's
 copy, the active one included, of each game Steam last ran longer ago than that.
+The Games list marks them **Old**.
 The time comes from `LastPlayed` in `userdata/*/config/localconfig.vdf`, or for
 non-Steam shortcuts from `LastPlayTime` in `userdata/*/config/shortcuts.vdf`.
 Games never played are kept. Steam keeps a shortcut's shader cache after the
