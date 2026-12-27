@@ -1,9 +1,10 @@
 {
   "name": "egpu-gamescope",
-  "version": "0.7.21",
+  "version": "0.7.22",
   "description": "Decky eGPU connection status and Gamescope restart",
   "type": "module",
   "license": "BSD-3-Clause",
+  "repository": "https://github.com/M15t/decky-egpu-helper",
   "scripts": {
     "build": "rollup -c",
     "test": "python3 -m unittest discover -s tests -v",
